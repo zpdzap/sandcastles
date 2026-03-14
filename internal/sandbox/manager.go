@@ -99,7 +99,7 @@ func (m *Manager) Create(name, task string, progress ProgressFunc) (*Sandbox, er
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
-		"-v", fmt.Sprintf("%s:/workspace", wtPath),
+		"-v", fmt.Sprintf("%s:%s", wtPath, wtPath),
 		"-v", fmt.Sprintf("%s:%s", gitDir, gitDir),
 	}
 
@@ -196,7 +196,10 @@ func (m *Manager) Create(name, task string, progress ProgressFunc) (*Sandbox, er
 	// Root setup script: patches, ownership, symlinks (single docker exec as root)
 	var rootScript strings.Builder
 
-	rootScript.WriteString(`python3 << 'PYEOF'
+	// Symlink /workspace → worktree host path so CWD matches git worktree list
+	rootScript.WriteString(fmt.Sprintf("rm -rf /workspace && ln -sfn %s /workspace\n", wtPath))
+
+	rootScript.WriteString(fmt.Sprintf(`python3 << 'PYEOF'
 import json, os
 p = '/home/sandcastle/.claude.json'
 try:
@@ -204,14 +207,14 @@ try:
 except:
     d = {}
 d['hasCompletedOnboarding'] = True
-d.setdefault('projects', {})['/workspace'] = {
+d.setdefault('projects', {})['%s'] = {
     'allowedTools': [],
     'hasTrustDialogAccepted': True,
     'hasCompletedProjectOnboarding': True,
 }
 json.dump(d, open(p, 'w'))
 PYEOF
-`)
+`, wtPath))
 
 	rootScript.WriteString(`python3 << 'PYEOF'
 import json
@@ -236,10 +239,10 @@ for name, installs in d.get('plugins', {}).items():
     for inst in installs:
         pp = inst.get('projectPath', '')
         if pp == '%s' or pp.startswith('%s/'):
-            inst['projectPath'] = '/workspace' + pp[%d:]
+            inst['projectPath'] = '%s' + pp[%d:]
 json.dump(d, open(p, 'w'))
 PYEOF
-`, m.projectDir, m.projectDir, len(m.projectDir)))
+`, m.projectDir, m.projectDir, wtPath, len(m.projectDir)))
 
 		hostClaude := filepath.Join(home, ".claude")
 		if hostClaude != "/home/sandcastle/.claude" {
@@ -280,7 +283,9 @@ PYEOF
 	}
 
 	report("Starting tmux session...")
-	userScript.WriteString("tmux new-session -d -s main || true\n")
+	// Start tmux at the real worktree path (not the /workspace symlink) so that
+	// Claude Code's CWD matches what git worktree list reports, fixing /resume.
+	userScript.WriteString(fmt.Sprintf("cd %s && tmux new-session -d -s main || true\n", wtPath))
 	userScript.WriteString(fmt.Sprintf(
 		`tmux set -t main status on && `+
 			`tmux set -t main status-left " sandcastle: %s " && `+
